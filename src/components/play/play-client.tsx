@@ -7,6 +7,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import {
   ArrowRight,
   Check,
+  CircleAlert,
   Clapperboard,
   Crown,
   Disc3,
@@ -20,6 +21,7 @@ import {
   RefreshCw,
   SkipForward,
   Target,
+  Terminal,
   Timer,
   Users,
   Volume2,
@@ -147,6 +149,7 @@ export default function PlayClient() {
     state: "loading",
     audioIssue: false,
   });
+  const [fails, setFails] = useState(0);
   const [resyncNonce, setResyncNonce] = useState(0);
   const [clipOpen, setClipOpen] = useState(false);
   const [votedRound, setVotedRound] = useState(-1);
@@ -171,10 +174,14 @@ export default function PlayClient() {
           `/api/live/state?playerId=${encodeURIComponent(id)}`,
           { cache: "no-store" },
         );
-        if (!r.ok) return;
+        if (!r.ok) {
+          if (!stop) setFails((f) => f + 1);
+          return;
+        }
         const j = (await r.json()) as LiveState;
         const t1 = Date.now();
         if (stop) return;
+        setFails(0);
         // Clock sync: assume the server stamped its time mid-flight and keep
         // the offset measured with the lowest round-trip (most accurate).
         const rtt = t1 - t0;
@@ -322,6 +329,40 @@ export default function PlayClient() {
 
   /* ------------------------------- identity gate ------------------------------ */
   if (!meChecked) return null;
+
+  // The API is answering with errors (bad DATABASE_URL, schema, …) — show
+  // the diagnosis instead of an endless spinner.
+  if (fails >= 2) {
+    return (
+      <GateShell icon={<CircleAlert className="size-9 text-neon" />}>
+        <h1 className="font-display text-2xl font-extrabold sm:text-3xl">
+          Сервер отвечает <span className="text-grad">ошибкой</span>
+        </h1>
+        <p className="mx-auto mt-3 max-w-sm text-sm text-white/55">
+          Страница открыта, но API не отвечает. Скорее всего, база данных на
+          сервере недоступна. Открой диагностику — там написано, что именно не
+          так.
+        </p>
+        <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
+          <a
+            href="/api/health"
+            target="_blank"
+            rel="noreferrer"
+            className="flex items-center gap-2 rounded-full bg-gradient-to-r from-neon to-viol px-6 py-3 text-sm font-bold transition-transform hover:scale-105 active:scale-95"
+          >
+            <Terminal className="size-4" /> Открыть диагностику
+          </a>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="flex items-center gap-2 rounded-full border border-white/15 bg-white/5 px-6 py-3 text-sm font-semibold text-white/75 transition-colors hover:bg-white/10"
+          >
+            <RefreshCw className="size-4" /> Повторить
+          </button>
+        </div>
+      </GateShell>
+    );
+  }
 
   const staleProfile = meId && s && !s.meValid;
   if (!meId || staleProfile) {

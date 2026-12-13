@@ -1,5 +1,6 @@
 import { getLobbyPlayersLite } from "@/lib/data";
 import LobbyClient from "@/components/lobby/lobby-client";
+import DbError from "@/components/db-error";
 
 export const dynamic = "force-dynamic";
 
@@ -8,6 +9,10 @@ export const metadata = {
 };
 
 export default async function LobbyPage() {
-  const players = await getLobbyPlayersLite();
-  return <LobbyClient initial={players} />;
+  try {
+    const players = await getLobbyPlayersLite();
+    return <LobbyClient initial={players} />;
+  } catch (err) {
+    return <DbError message={(err as Error)?.message} />;
+  }
 }

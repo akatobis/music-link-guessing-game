@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { getGamesHistory } from "@/lib/data";
 import { ProviderIcon } from "@/components/provider-chip";
+import DbError from "@/components/db-error";
 import type { MusicProvider } from "@/lib/providers";
 
 export const dynamic = "force-dynamic";
@@ -35,9 +36,10 @@ const dateFmt = new Intl.DateTimeFormat("ru-RU", {
 });
 
 export default async function HistoryPage() {
-  const history = await getGamesHistory(30);
+  try {
+    const history = await getGamesHistory(30);
 
-  return (
+    return (
     <div className="mx-auto max-w-4xl px-4 py-14 sm:px-6">
       <div className="mb-10">
         <p className="mb-2 flex items-center gap-2 text-xs font-semibold tracking-[0.25em] text-white/40 uppercase">
@@ -219,6 +221,9 @@ export default async function HistoryPage() {
           })}
         </div>
       )}
-    </div>
-  );
+      </div>
+    );
+  } catch (err) {
+    return <DbError message={(err as Error)?.message} />;
+  }
 }
