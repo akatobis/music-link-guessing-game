@@ -10,7 +10,7 @@ export async function DELETE(
   const { id } = await params;
   const deleted = await db.delete(songs).where(eq(songs.id, id)).returning();
   if (deleted.length === 0) {
-    return NextResponse.json({ error: "not_found" }, { status: 404 });
+    return NextResponse.json({ ok: true, alreadyGone: true });
   }
   return NextResponse.json({ ok: true });
 }

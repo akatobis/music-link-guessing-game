@@ -16,7 +16,7 @@ export async function POST(req: Request) {
   let st = await getOrCreateState();
   const songId = st.roundOrder?.[st.roundIndex];
   if (st.status !== "reveal" || !songId) {
-    return NextResponse.json({ error: "not_reveal" }, { status: 409 });
+    return NextResponse.json({ ok: false, reason: "not_reveal" });
   }
 
   await addSignal(songId, playerId, "next");

@@ -5,6 +5,12 @@ export interface ResolvedMeta {
   title: string;
   artist: string;
   thumbnail: string | null;
+  /**
+   * "no"  = the provider answered with a definitive 404/400: this track does
+   *         not exist (deleted, private, bad link) → it can never play.
+   * absent = unknown (network hiccup, rate limit) → do not block the user.
+   */
+  exists?: "yes" | "no";
 }
 
 const EMPTY: ResolvedMeta = { title: "", artist: "", thumbnail: null };
@@ -40,6 +46,39 @@ async function fetchJson(url: string): Promise<Record<string, unknown>> {
   return (await res.json()) as Record<string, unknown>;
 }
 
+async function fetchJsonStatus(
+  url: string,
+): Promise<{ status: number; body: Record<string, unknown> | null }> {
+  let last: { status: number; body: Record<string, unknown> | null } = {
+    status: 0,
+    body: null,
+  };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(url, {
+        headers: { "User-Agent": UA, Accept: "application/json" },
+        signal: timeoutSignal(8000),
+        cache: "no-store",
+      });
+      if (res.status >= 500 && attempt === 0) {
+        // Transient server error — retry once before drawing conclusions.
+        last = { status: res.status, body: null };
+        await new Promise((r) => setTimeout(r, 700));
+        continue;
+      }
+      if (!res.ok) return { status: res.status, body: null };
+      return {
+        status: res.status,
+        body: (await res.json()) as Record<string, unknown>,
+      };
+    } catch {
+      last = { status: 0, body: null };
+      if (attempt === 0) await new Promise((r) => setTimeout(r, 700));
+    }
+  }
+  return last;
+}
+
 function splitTitleArtist(raw: string): { title: string; artist: string } {
   const seps = [" — ", " – ", " - ", " · "];
   for (const sep of seps) {
@@ -56,13 +95,25 @@ function splitTitleArtist(raw: string): { title: string; artist: string } {
 async function resolveYouTube(parsed: ParsedLink): Promise<ResolvedMeta> {
   const fallbackThumb = youtubeThumb(parsed.providerId);
   try {
-    const j = await fetchJson(
+    const { status, body } = await fetchJsonStatus(
       `https://www.youtube.com/oembed?url=${encodeURIComponent(parsed.pageUrl)}&format=json`,
     );
+    if (status === 400 || status === 404) {
+      // YouTube answers 400 for unknown/deleted videos, 404 for bad URLs.
+      return { title: "", artist: "", thumbnail: fallbackThumb, exists: "no" };
+    }
+    if (!body) {
+      // 401/403/429 etc — could be "embedding disabled" OR a rate limit, so we
+      // do not block here; the client-side playback test decides that.
+      return { title: "", artist: "", thumbnail: fallbackThumb };
+    }
     return {
-      title: String(j.title ?? "").trim(),
-      artist: String(j.author_name ?? "").trim(),
-      thumbnail: j.thumbnail_url ? String(j.thumbnail_url) : fallbackThumb,
+      title: String(body.title ?? "").trim(),
+      artist: String(body.author_name ?? "").trim(),
+      thumbnail: body.thumbnail_url
+        ? String(body.thumbnail_url)
+        : fallbackThumb,
+      exists: "yes",
     };
   } catch {
     return { title: "", artist: "", thumbnail: fallbackThumb };
@@ -71,15 +122,22 @@ async function resolveYouTube(parsed: ParsedLink): Promise<ResolvedMeta> {
 
 async function resolveSpotify(parsed: ParsedLink): Promise<ResolvedMeta> {
   try {
-    const j = await fetchJson(
+    const { status, body } = await fetchJsonStatus(
       `https://open.spotify.com/oembed?url=${encodeURIComponent(parsed.pageUrl)}`,
     );
-    const raw = String(j.title ?? "").trim();
+    if (status === 400 || status === 404 || status === 504) {
+      // Spotify answers 504 for track ids that do not exist (verified with
+      // several fake ids), 400/404 for malformed ones.
+      return { ...EMPTY, exists: "no" };
+    }
+    if (!body) return { ...EMPTY };
+    const raw = String(body.title ?? "").trim();
     const { title, artist } = splitTitleArtist(raw);
     return {
       title,
       artist,
-      thumbnail: j.thumbnail_url ? String(j.thumbnail_url) : null,
+      thumbnail: body.thumbnail_url ? String(body.thumbnail_url) : null,
+      exists: "yes",
     };
   } catch {
     return { ...EMPTY };
@@ -115,6 +173,7 @@ async function resolveYandex(parsed: ParsedLink): Promise<ResolvedMeta> {
       signal: timeoutSignal(9000),
       cache: "no-store",
     });
+    if (res.status === 404) return { ...EMPTY, exists: "no" };
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const html = await res.text();
 
@@ -133,6 +192,7 @@ async function resolveYandex(parsed: ParsedLink): Promise<ResolvedMeta> {
       title,
       artist: artist || musicMusician || description.slice(0, 80) || "",
       thumbnail: image || null,
+      exists: "yes",
     };
   } catch {
     return { ...EMPTY };

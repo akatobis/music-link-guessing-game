@@ -13,20 +13,51 @@ declare global {
 
 let ytPromise: Promise<void> | null = null;
 
-export function loadYouTubeApi(): Promise<void> {
+/**
+ * Loads the IFrame API with a hard timeout and two retries. On networks where
+ * YouTube is blocked/throttled (common in RU) the script simply never arrives —
+ * without this the player would hang on "loading" forever and the room would
+ * wait for a browser that can never play anything.
+ */
+export function loadYouTubeApi(timeoutMs = 10000): Promise<void> {
   if (typeof window === "undefined") return Promise.resolve();
   if (window.YT?.Player) return Promise.resolve();
   if (!ytPromise) {
-    ytPromise = new Promise((resolve) => {
+    ytPromise = new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        if (ok) {
+          resolve();
+        } else {
+          // Allow the next attempt to start a fresh load.
+          ytPromise = null;
+          reject(new Error("youtube_api_unavailable"));
+        }
+      };
+
       const prev = window.onYouTubeIframeAPIReady;
       window.onYouTubeIframeAPIReady = () => {
         prev?.();
-        resolve();
+        finish(true);
       };
-      const tag = document.createElement("script");
-      tag.src = "https://www.youtube.com/iframe_api";
-      tag.async = true;
-      document.head.appendChild(tag);
+
+      const load = (attempt: number) => {
+        const tag = document.createElement("script");
+        tag.src = `https://www.youtube.com/iframe_api${
+          attempt ? `?retry=${attempt}` : ""
+        }`;
+        tag.async = true;
+        tag.onerror = () => {
+          tag.remove();
+          if (attempt < 2) load(attempt + 1);
+          else finish(false);
+        };
+        document.head.appendChild(tag);
+      };
+      load(0);
+      window.setTimeout(() => finish(false), timeoutMs);
     });
   }
   return ytPromise;
@@ -37,6 +68,8 @@ export type EngineState = "loading" | "ready" | "playing" | "ended" | "error";
 export interface EngineInfo {
   state: EngineState;
   audioIssue: boolean;
+  /** Short diagnostic line shown when something goes wrong (why, which signals arrived). */
+  detail?: string;
 }
 
 /**
@@ -77,6 +110,7 @@ export function YouTubeEngine({
   const kickedRef = useRef(false);
   const endedRef = useRef(false);
   const kickTimerRef = useRef<number | null>(null);
+  const kickWatchRef = useRef<number | null>(null);
   const driftRef = useRef<number | null>(null);
   const infoRef = useRef<EngineInfo>({ state: "loading", audioIssue: false });
   const firstNonceRef = useRef(resyncNonce);
@@ -95,9 +129,12 @@ export function YouTubeEngine({
 
   const setInfo = useCallback((patch: Partial<EngineInfo>) => {
     const next = { ...infoRef.current, ...patch };
+    const cur = infoRef.current;
+    // Compare EVERY field — a detail-only update used to be dropped here.
     if (
-      next.state === infoRef.current.state &&
-      next.audioIssue === infoRef.current.audioIssue
+      next.state === cur.state &&
+      next.audioIssue === cur.audioIssue &&
+      next.detail === cur.detail
     ) {
       return;
     }
@@ -143,6 +180,16 @@ export function YouTubeEngine({
       /* noop */
     }
     setInfo({ state: "playing", audioIssue: false });
+
+    // If the media CDN is blocked, playVideo() silently never starts: catch
+    // that instead of showing a frozen "Подключаюсь…" forever.
+    if (kickWatchRef.current !== null) window.clearTimeout(kickWatchRef.current);
+    kickWatchRef.current = window.setTimeout(() => {
+      const cur = infoRef.current.state;
+      if (cur !== "playing" && cur !== "ended" && cur !== "error") {
+        setInfo({ audioIssue: true });
+      }
+    }, 8000);
 
     clearDrift();
     driftRef.current = window.setInterval(() => {
@@ -201,8 +248,18 @@ export function YouTubeEngine({
     infoRef.current = { state: "loading", audioIssue: false };
     cbRef.current.onInfo?.(infoRef.current);
 
-    // Never let one slow browser hold the whole room hostage.
-    const watchdog = window.setTimeout(report, 15000);
+    // Never let one slow browser hold the whole room hostage: after 15s we
+    // stop waiting AND surface the problem to the player.
+    const watchdog = window.setTimeout(() => {
+      if (infoRef.current.state === "loading") {
+        setInfo({
+          state: "error",
+          audioIssue: true,
+          detail: "плеер YouTube не ответил за 15 секунд (сеть?)",
+        });
+      }
+      report();
+    }, 15000);
 
     const markLoaded = () => {
       if (loadedRef.current) return;
@@ -212,7 +269,8 @@ export function YouTubeEngine({
       schedule();
     };
 
-    loadYouTubeApi().then(() => {
+    loadYouTubeApi()
+      .then(() => {
       if (cancelled) return;
       const mount = document.createElement("div");
       host.appendChild(mount);
@@ -249,6 +307,10 @@ export function YouTubeEngine({
             if (cancelled) return;
             const S = window.YT.PlayerState;
             if (e.data === S.PLAYING) {
+              if (kickWatchRef.current !== null) {
+                window.clearTimeout(kickWatchRef.current);
+                kickWatchRef.current = null;
+              }
               if (!kickedRef.current) {
                 // Preload done: freeze at the very beginning and wait.
                 try {
@@ -274,20 +336,40 @@ export function YouTubeEngine({
               }
             }
           },
-          onError: () => {
+          onError: (e: any) => {
             if (cancelled) return;
-            setInfo({ state: "error", audioIssue: true });
+            setInfo({
+              state: "error",
+              audioIssue: true,
+              detail: `YouTube ответил ошибкой плеера, код ${e?.data ?? "?"}`,
+            });
             // Tell the room we're "done" so nobody waits for a broken embed.
             report();
           },
         },
       });
       playerRef.current = player;
-    });
+    })
+      .catch(() => {
+        if (cancelled) return;
+        // YouTube is unreachable from this network (blocked / throttled):
+        // say it out loud instead of hanging on "loading" forever, and let
+        // the room proceed without this browser.
+        setInfo({
+          state: "error",
+          audioIssue: true,
+          detail: "API YouTube не загрузился — сеть его блокирует",
+        });
+        report();
+      });
 
     return () => {
       cancelled = true;
       window.clearTimeout(watchdog);
+      if (kickWatchRef.current !== null) {
+        window.clearTimeout(kickWatchRef.current);
+        kickWatchRef.current = null;
+      }
       if (readyFallback !== null) window.clearTimeout(readyFallback);
       clearKick();
       clearDrift();

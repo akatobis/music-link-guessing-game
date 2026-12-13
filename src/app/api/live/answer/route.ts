@@ -26,23 +26,23 @@ export async function POST(req: Request) {
 
   const st = await getOrCreateState();
   if (st.status !== "playing" || !st.phaseEndsAt) {
-    return NextResponse.json({ error: "not_playing" }, { status: 409 });
+    return NextResponse.json({ ok: false, reason: "not_playing" });
   }
 
   const nowMs = Date.now();
   if (nowMs >= st.phaseEndsAt.getTime()) {
-    return NextResponse.json({ error: "too_late" }, { status: 410 });
+    return NextResponse.json({ ok: false, reason: "too_late" });
   }
 
   const songId = st.roundOrder[st.roundIndex];
   const [song] = await db.select().from(songs).where(eq(songs.id, songId));
   if (!song) {
-    return NextResponse.json({ error: "no_song" }, { status: 409 });
+    return NextResponse.json({ ok: false, reason: "no_song" });
   }
 
   const [me] = await db.select().from(players).where(eq(players.id, playerId));
   if (!me) {
-    return NextResponse.json({ error: "no_player" }, { status: 404 });
+    return NextResponse.json({ ok: false, reason: "no_player" });
   }
 
   // The same track may have been added by several players — all of them are
@@ -50,7 +50,7 @@ export async function POST(req: Request) {
   const owners = await ownersOfSong(song);
 
   if (owners.has(playerId)) {
-    return NextResponse.json({ error: "own_song" }, { status: 403 });
+    return NextResponse.json({ ok: false, reason: "own_song" });
   }
 
   const existing = await db
@@ -63,7 +63,7 @@ export async function POST(req: Request) {
       ),
     );
   if (existing.length > 0) {
-    return NextResponse.json({ error: "already" }, { status: 409 });
+    return NextResponse.json({ ok: false, reason: "already" });
   }
 
   const startMs = st.phaseEndsAt.getTime() - MAX_ROUND_S * 1000;

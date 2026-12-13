@@ -82,6 +82,7 @@ export default function LobbyClient({
   const [starting, startGame] = useTransition();
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   // claim flow
   const [claimTargetId, setClaimTargetId] = useState<string | null>(null);
@@ -190,6 +191,16 @@ export default function LobbyClient({
   function addPlayer() {
     if (!name.trim() || pin.length !== 4) return;
     setError(null);
+    // Catch duplicates locally — no pointless 409 round-trip (and no scary
+    // "Failed to load resource" in the console).
+    if (
+      players.some(
+        (p) => p.name.trim().toLowerCase() === name.trim().toLowerCase(),
+      )
+    ) {
+      setError("Игрок с таким именем уже есть");
+      return;
+    }
     startTransition(async () => {
       const res = await fetch("/api/players", {
         method: "POST",
@@ -216,9 +227,17 @@ export default function LobbyClient({
   }
 
   function removeSong(id: string) {
+    // In-flight guard: impatient double-clicks on a slow connection used to
+    // fire DELETE several times (first 200, the rest 404 in the console).
+    if (deletingId) return;
+    setDeletingId(id);
     startTransition(async () => {
-      await fetch(`/api/songs/${id}`, { method: "DELETE" });
-      load();
+      try {
+        await fetch(`/api/songs/${id}`, { method: "DELETE" });
+      } finally {
+        setDeletingId(null);
+        load();
+      }
     });
   }
 
@@ -679,10 +698,15 @@ export default function LobbyClient({
                       <button
                         type="button"
                         onClick={() => removeSong(s.id)}
-                        className="rounded-full p-2 text-white/25 transition-colors hover:bg-white/10 hover:text-neon"
+                        disabled={deletingId === s.id}
+                        className="rounded-full p-2 text-white/25 transition-colors hover:bg-white/10 hover:text-neon disabled:opacity-50"
                         aria-label={`Удалить трек ${s.title}`}
                       >
-                        <Trash2 className="size-3.5" />
+                        {deletingId === s.id ? (
+                          <Loader2 className="size-3.5 animate-spin" />
+                        ) : (
+                          <Trash2 className="size-3.5" />
+                        )}
                       </button>
                     </div>
                   ))}

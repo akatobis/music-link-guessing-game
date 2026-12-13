@@ -16,6 +16,7 @@ import {
   Headphones,
   History,
   Loader2,
+  Lock,
   Music2,
   Play,
   RefreshCw,
@@ -32,11 +33,8 @@ import { PROVIDER_META, type MusicProvider } from "@/lib/providers";
 import { ProviderChip } from "@/components/provider-chip";
 import { Equalizer } from "@/components/equalizer";
 import { Vinyl } from "@/components/vinyl";
-import {
-  YouTubeEngine,
-  loadYouTubeApi,
-  type EngineInfo,
-} from "./synced-yt";
+import { loadYouTubeApi, type EngineInfo } from "./synced-yt";
+import { TrackEngine } from "./track-engine";
 import { ClipViewer } from "./clip-viewer";
 import { celebrate } from "@/lib/confetti";
 
@@ -94,6 +92,8 @@ interface LiveState {
   maxRoundS: number;
   revealS: number;
   scores: ScoreRow[];
+  /** true while guessing: the table is frozen so it can't leak who answered */
+  scoresFrozen: boolean;
   players: PlayerLite[];
   onlineCount: number;
   playersCount: number;
@@ -151,6 +151,7 @@ export default function PlayClient() {
   });
   const [fails, setFails] = useState(0);
   const [resyncNonce, setResyncNonce] = useState(0);
+  const [engineAttempt, setEngineAttempt] = useState(0);
   const [clipOpen, setClipOpen] = useState(false);
   const [votedRound, setVotedRound] = useState(-1);
   const offsetRef = useRef(0);
@@ -408,8 +409,12 @@ export default function PlayClient() {
         </h1>
         <p className="mx-auto mt-3 max-w-sm text-sm text-white/55">
           Треки подгружаются заранее, а стартуют одновременно у всех — когда
-          каждый будет готов. Нажми кнопку, чтобы браузер разрешил звук
-          (кроме треков со Spotify и Яндекса — там play жмём вручную).
+          каждый будет готов. Нажми кнопку, чтобы браузер разрешил звук, —
+          дальше всё включается само.
+        </p>
+        <p className="mx-auto mt-3 max-w-xs rounded-xl border border-white/8 bg-white/[0.04] px-3.5 py-2.5 text-[11px] leading-relaxed text-white/45">
+          Если треки не звучат — скорее всего, сеть блокирует музыкальный
+          сервис. Включи VPN, и всё заработает.
         </p>
         <button
           type="button"
@@ -666,12 +671,15 @@ export default function PlayClient() {
   /* ------------------------ loading / countdown / playing / reveal ------------------------ */
   return (
     <div className="mx-auto max-w-3xl px-4 pt-8 pb-24 sm:px-6">
-      {/* Hidden YouTube engine: mounted from the "loading" phase on, so the
-          track is already buffered when the shared countdown ends. */}
-      {roundLive && s.song && isYT && (
-        <YouTubeEngine
-          key={`${s.song.id}-${s.roundIndex}`}
-          videoId={s.song.providerId}
+      {/* Invisible audio engine (YouTube / Spotify / Yandex behave the same
+          from the outside): mounted from the "loading" phase on, so the track
+          is already buffered when the shared countdown ends. */}
+      {roundLive && s.song && (
+        <TrackEngine
+          key={`${s.song.id}-${s.roundIndex}-${engineAttempt}`}
+          provider={s.song.provider}
+          providerId={s.song.providerId}
+          albumId={s.song.albumId}
           startAtMs={startAtMs}
           offsetRef={offsetRef}
           resyncNonce={resyncNonce}
@@ -734,27 +742,43 @@ export default function PlayClient() {
             />
 
             <div className="relative mb-4 flex items-center justify-between gap-3">
-              <ProviderChip provider={s.song.provider as MusicProvider} />
+              {/* identical for every track, whatever service it came from */}
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-white/12 bg-white/[0.05] px-2.5 py-1 text-[11px] font-semibold tracking-wide text-white/60">
+                <Headphones className="size-3.5" />
+                Угадай, чей трек
+              </span>
               <span className="text-xs text-white/35">
                 {s.status === "loading"
                   ? "подгружаем у всех"
                   : s.status === "countdown"
                     ? "все готовы"
-                    : isYT
-                      ? "звук без картинки — так честнее"
-                      : "жми play в плеере"}
+                    : "звук без картинки — так честнее"}
               </span>
             </div>
 
-            {/* Spotify / Yandex iframe stays mounted (hidden) while loading */}
-            {!isYT && (
-              <NativeAudioEmbed
-                key={s.song.id}
-                provider={s.song.provider as MusicProvider}
-                embedUrl={s.song.embedUrl}
-                visible={s.status === "playing"}
-                onLoaded={() => reportLoaded(songId)}
-              />
+            {/* Track can't start in this browser (blocked / throttled network) */}
+            {engine.state === "error" && (
+              <div className="relative mb-4 flex items-start gap-3 rounded-2xl border border-neon/40 bg-neon/10 px-4 py-3 text-left">
+                <CircleAlert className="mt-0.5 size-4 shrink-0 text-neon" />
+                <div className="min-w-0 flex-1 text-xs leading-relaxed text-white/70">
+                  <b className="text-neon">Трек не запускается</b> — чаще всего
+                  это блокировка или очень медленный доступ к музыкальному
+                  сервису в вашей сети. Включи VPN/прокси и нажми «Повторить».
+                  Остальные игроки слышат трек нормально — тебя ждать не будут.
+                  <button
+                    type="button"
+                    onClick={() => setEngineAttempt((n) => n + 1)}
+                    className="ml-1.5 inline-flex items-center gap-1 rounded-full bg-white/10 px-2.5 py-1 font-bold text-white transition-colors hover:bg-white/20"
+                  >
+                    <RefreshCw className="size-3" /> Повторить
+                  </button>
+                  {engine.detail && (
+                    <p className="mt-1.5 font-mono text-[10px] leading-relaxed break-words text-white/35">
+                      {engine.detail}
+                    </p>
+                  )}
+                </div>
+              </div>
             )}
 
             {/* LOADING */}
@@ -798,16 +822,18 @@ export default function PlayClient() {
                     );
                   })}
                 </div>
-                {isYT && engine.state === "error" && (
-                  <p className="max-w-xs text-xs text-neon">
-                    Этот трек не запускается в твоём браузере — остальные
-                    слышат его как обычно, тебя ждать не будут.
-                  </p>
-                )}
-                {!isYT && (
-                  <p className="text-xs text-white/40">
-                    Когда начнётся игра, нажми play в плеере.
-                  </p>
+                {engine.state === "error" && (
+                  <div className="flex max-w-xs flex-col items-center gap-1.5">
+                    <p className="text-xs text-neon">
+                      Этот трек не запускается в твоём браузере — остальные
+                      слышат его как обычно, тебя ждать не будут.
+                    </p>
+                    {engine.detail && (
+                      <p className="font-mono text-[10px] leading-relaxed break-words text-white/35">
+                        {engine.detail}
+                      </p>
+                    )}
+                  </div>
                 )}
               </div>
             )}
@@ -827,9 +853,7 @@ export default function PlayClient() {
                   {Math.max(secondsLeft, 1)}
                 </motion.div>
                 <p className="max-w-xs text-sm text-white/50">
-                  {isYT
-                    ? "Трек стартует сам — у всех в один момент"
-                    : "Как только отсчёт закончится — жми play в плеере"}
+                  Трек стартует сам — у всех в один момент
                 </p>
               </div>
             )}
@@ -837,7 +861,7 @@ export default function PlayClient() {
             {/* PLAYING */}
             {s.status === "playing" && (
               <>
-                {isYT && (
+                {(
                   <div className="relative flex flex-col items-center gap-6 py-2">
                     <Vinyl
                       spinning={engine.state === "playing" && !engine.audioIssue}
@@ -856,12 +880,14 @@ export default function PlayClient() {
                             : "Звук не пошёл? Нажми «Перезапустить»"
                           : engine.state === "ended"
                             ? "Трек доиграл до конца"
-                            : engine.state === "playing"
-                              ? "Играет у всех одновременно"
+                          : engine.state === "playing"
+                            ? "Играет у всех одновременно"
+                            : engine.state === "ready"
+                              ? "Трек загружен — ждём момента старта"
                               : "Подключаюсь…"}
                       </span>
                     </div>
-                    {engine.audioIssue && engine.state !== "ended" && (
+                    {engine.audioIssue && engine.state !== "ended" ? (
                       <button
                         type="button"
                         onClick={() => setResyncNonce((n) => n + 1)}
@@ -870,6 +896,21 @@ export default function PlayClient() {
                         <RefreshCw className="size-4" /> Перезапустить звук
                         <Volume2 className="size-4" />
                       </button>
+                    ) : (
+                      engine.state !== "ended" && (
+                        <button
+                          type="button"
+                          onClick={() => setResyncNonce((n) => n + 1)}
+                          className="text-xs text-white/30 underline-offset-2 transition-colors hover:text-white/60 hover:underline"
+                        >
+                          Не слышно? Перезапустить звук
+                        </button>
+                      )
+                    )}
+                    {engine.audioIssue && engine.detail && (
+                      <p className="max-w-sm text-center font-mono text-[10px] leading-relaxed break-words text-white/30">
+                        {engine.detail}
+                      </p>
                     )}
                   </div>
                 )}
@@ -1164,8 +1205,18 @@ export default function PlayClient() {
         )}
       </AnimatePresence>
 
-      {/* live leaderboard */}
-      <div className="mt-8 flex flex-wrap items-center justify-center gap-x-5 gap-y-2 text-xs text-white/40">
+      {/* leaderboard — frozen on the server while people are guessing */}
+      {s.scoresFrozen && (
+        <p className="mt-8 flex items-center justify-center gap-1.5 text-[11px] text-white/35">
+          <Lock className="size-3" />
+          счёт обновится после разгадки — чтобы никто не узнал ответ по чужим очкам
+        </p>
+      )}
+      <div
+        className={`${
+          s.scoresFrozen ? "mt-2" : "mt-8"
+        } flex flex-wrap items-center justify-center gap-x-5 gap-y-2 text-xs text-white/40`}
+      >
         {s.scores.map((row) => (
           <span
             key={row.playerId}
@@ -1245,74 +1296,5 @@ function AnswerButton({
         {player.name}
       </span>
     </button>
-  );
-}
-
-/**
- * Spotify / Yandex embed. It stays mounted from the "loading" phase so the
- * page is already loaded when the round starts; it is only moved off-screen
- * (never unmounted) until it is needed.
- */
-function NativeAudioEmbed({
-  provider,
-  embedUrl,
-  visible,
-  onLoaded,
-}: {
-  provider: MusicProvider;
-  embedUrl: string;
-  visible: boolean;
-  onLoaded: () => void;
-}) {
-  const [tapped, setTapped] = useState(false);
-  const loadedCb = useRef(onLoaded);
-
-  useEffect(() => {
-    loadedCb.current = onLoaded;
-  });
-
-  // Never block the room if the embed refuses to fire its load event.
-  useEffect(() => {
-    const t = window.setTimeout(() => loadedCb.current?.(), 12000);
-    return () => window.clearTimeout(t);
-  }, []);
-
-  const src =
-    provider === "spotify"
-      ? `${embedUrl}?utm_source=generator&theme=0`
-      : embedUrl;
-
-  return (
-    <div
-      aria-hidden={!visible}
-      className={
-        visible
-          ? "relative flex flex-col items-center gap-4"
-          : "pointer-events-none absolute top-0 -left-[9999px] w-[400px] opacity-0"
-      }
-    >
-      <iframe
-        src={src}
-        className="w-full max-w-md rounded-2xl border-0"
-        height={provider === "spotify" ? 152 : 150}
-        allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture"
-        title={`${provider} player`}
-        onLoad={() => loadedCb.current?.()}
-      />
-      {visible && (
-        <button
-          type="button"
-          onClick={() => setTapped(true)}
-          className={`flex items-center gap-2 rounded-full px-5 py-2.5 text-sm font-bold transition-all ${
-            tapped
-              ? "bg-white/10 text-white/40"
-              : "animate-glow-pulse bg-white text-ink hover:scale-105"
-          }`}
-        >
-          <Play className="size-4" />
-          {tapped ? "Слушай и угадывай!" : "Нажми play в плеере выше ↑"}
-        </button>
-      )}
-    </div>
   );
 }

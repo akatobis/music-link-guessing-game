@@ -57,9 +57,28 @@ export async function GET(req: Request) {
 
   const answerRows = await db.select().from(liveAnswers);
 
+  const roundSongId =
+    st.status === "loading" ||
+    st.status === "countdown" ||
+    st.status === "playing" ||
+    st.status === "reveal"
+      ? (st.roundOrder?.[st.roundIndex] ?? null)
+      : null;
+
+  // FAIRNESS: while people are still guessing, the leaderboard must not move.
+  // Otherwise a live score jump tells everybody "this player just got it
+  // right". During the listening phase we therefore count only answers from
+  // PREVIOUS rounds; the current round is added once the answer is revealed.
+  // This is done on the server on purpose — hiding it only in the UI would
+  // still leak through the network response.
+  const scoresFrozen = st.status === "playing" && roundSongId !== null;
+  const scoredAnswers = scoresFrozen
+    ? answerRows.filter((a) => a.songId !== roundSongId)
+    : answerRows;
+
   // NB: sort must happen AFTER points are summed, otherwise the "winner"
   // is just the first registered player.
-  const scores = buildLeaderboard(playerRows, answerRows);
+  const scores = buildLeaderboard(playerRows, scoredAnswers);
 
   const base = {
     serverNow: nowMs,
@@ -72,6 +91,7 @@ export async function GET(req: Request) {
     maxRoundS: MAX_ROUND_S,
     revealS: REVEAL_S,
     scores,
+    scoresFrozen,
     players: playerRows.map((p) => ({ id: p.id, name: p.name, color: p.color })),
     onlineCount,
     playersCount: playerRows.length,

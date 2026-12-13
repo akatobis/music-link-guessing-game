@@ -10,7 +10,7 @@ export const dynamic = "force-dynamic";
 export async function POST() {
   const st = await getOrCreateState();
   if (st.status !== "reveal") {
-    return NextResponse.json({ error: "not_reveal" }, { status: 409 });
+    return NextResponse.json({ ok: false, reason: "not_reveal" });
   }
   const next = await holdReveal(st);
   return NextResponse.json({

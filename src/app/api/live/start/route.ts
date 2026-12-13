@@ -22,7 +22,7 @@ export const dynamic = "force-dynamic";
 export async function POST() {
   const st = await getOrCreateState();
   if (st.status !== "lobby" && st.status !== "finished") {
-    return NextResponse.json({ error: "already_running" }, { status: 409 });
+    return NextResponse.json({ ok: false, reason: "already_running" });
   }
 
   const playerRows = await db.select().from(players);

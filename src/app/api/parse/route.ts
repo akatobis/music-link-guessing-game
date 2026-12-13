@@ -16,5 +16,17 @@ export async function POST(req: Request) {
   }
 
   const meta = await resolveMetadata(parsed);
+
+  // The provider says this track does not exist — it can never be played.
+  if (meta.exists === "no") {
+    return NextResponse.json(
+      {
+        error:
+          parsed.provider === "youtube" ? "video_missing" : "track_missing",
+      },
+      { status: 422 },
+    );
+  }
+
   return NextResponse.json({ ...parsed, ...meta });
 }
