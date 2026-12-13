@@ -1,9 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type MutableRefObject } from "react";
-import { Loader2, RefreshCw, Volume2 } from "lucide-react";
-import { Vinyl } from "@/components/vinyl";
-import { Equalizer } from "@/components/equalizer";
+import { useCallback, useEffect, useRef, type MutableRefObject } from "react";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -35,135 +32,192 @@ export function loadYouTubeApi(): Promise<void> {
   return ytPromise;
 }
 
-type SyncState = "loading" | "queued" | "playing" | "ended" | "error";
+export type EngineState = "loading" | "ready" | "playing" | "ended" | "error";
+
+export interface EngineInfo {
+  state: EngineState;
+  audioIssue: boolean;
+}
 
 /**
- * Hidden YouTube player that starts the track at `startAtMs` (server epoch)
- * and plays it through to the end, correcting drift against the shared clock.
+ * Headless hidden YouTube player with a two-step start:
+ *
+ *  1. PRELOAD — as soon as it is mounted (while the room is in the "loading"
+ *     phase) the video is started muted, so the browser buffers it, then it is
+ *     frozen at 0:00 and `onLoaded` tells the server "I'm ready".
+ *  2. START — when the server announces the shared start time (`startAtMs`,
+ *     server epoch) the sound is switched on and playback begins at exactly
+ *     that moment on every device.
+ *
+ * Drift is corrected against the shared clock while the track plays.
  */
-export function SyncedYouTube({
+export function YouTubeEngine({
   videoId,
   startAtMs,
   offsetRef,
-  accent,
+  resyncNonce,
+  onLoaded,
   onEnded,
+  onInfo,
 }: {
   videoId: string;
-  startAtMs: number;
+  /** Server-epoch start time; null while the room is still loading. */
+  startAtMs: number | null;
   offsetRef: MutableRefObject<number>;
-  accent: string;
+  resyncNonce: number;
+  onLoaded?: () => void;
   onEnded?: () => void;
+  onInfo?: (info: EngineInfo) => void;
 }) {
   const hostRef = useRef<HTMLDivElement>(null);
   const playerRef = useRef<any>(null);
-  // Keep the callback in a ref: the parent re-renders every 200ms (live
-  // timer), so passing the function into effect deps would endlessly destroy
-  // and recreate the player — it could never finish loading.
-  const onEndedRef = useRef<typeof onEnded>(onEnded);
-  const snipRef = useRef<number | null>(null); // snippet start (sec, in-video)
-  const durationRef = useRef<number>(0);
+  const startAtRef = useRef<number | null>(startAtMs);
+  const loadedRef = useRef(false);
+  const reportedRef = useRef(false);
+  const kickedRef = useRef(false);
+  const endedRef = useRef(false);
   const kickTimerRef = useRef<number | null>(null);
   const driftRef = useRef<number | null>(null);
-  const [state, setState] = useState<SyncState>("loading");
-  const [audioIssue, setAudioIssue] = useState(false);
+  const infoRef = useRef<EngineInfo>({ state: "loading", audioIssue: false });
+  const firstNonceRef = useRef(resyncNonce);
+  // Callbacks live in a ref: the parent re-renders constantly (live timer) and
+  // must never cause the player to be torn down and rebuilt.
+  const cbRef = useRef({ onLoaded, onEnded, onInfo });
 
   useEffect(() => {
-    onEndedRef.current = onEnded;
-  }, [onEnded]);
+    cbRef.current = { onLoaded, onEnded, onInfo };
+  });
 
   const serverNow = useCallback(
     () => Date.now() + offsetRef.current,
     [offsetRef],
   );
 
-  const clearTimers = useCallback(() => {
+  const setInfo = useCallback((patch: Partial<EngineInfo>) => {
+    const next = { ...infoRef.current, ...patch };
+    if (
+      next.state === infoRef.current.state &&
+      next.audioIssue === infoRef.current.audioIssue
+    ) {
+      return;
+    }
+    infoRef.current = next;
+    cbRef.current.onInfo?.(next);
+  }, []);
+
+  const report = useCallback(() => {
+    if (reportedRef.current) return;
+    reportedRef.current = true;
+    cbRef.current.onLoaded?.();
+  }, []);
+
+  const clearKick = useCallback(() => {
     if (kickTimerRef.current !== null) {
       window.clearTimeout(kickTimerRef.current);
       kickTimerRef.current = null;
     }
+  }, []);
+
+  const clearDrift = useCallback(() => {
     if (driftRef.current !== null) {
       window.clearInterval(driftRef.current);
       driftRef.current = null;
     }
   }, []);
 
+  /** Switch the sound on and jump to the shared position. */
+  const kick = useCallback(() => {
+    const p = playerRef.current;
+    const start = startAtRef.current;
+    if (!p?.playVideo || start === null) return;
+    clearKick();
+    const elapsed = Math.max(0, (serverNow() - start) / 1000);
+    kickedRef.current = true;
+    endedRef.current = false;
+    try {
+      p.unMute?.();
+      p.setVolume?.(100);
+      p.seekTo(elapsed, true);
+      p.playVideo();
+    } catch {
+      /* noop */
+    }
+    setInfo({ state: "playing", audioIssue: false });
+
+    clearDrift();
+    driftRef.current = window.setInterval(() => {
+      const pl = playerRef.current;
+      const st = startAtRef.current;
+      if (!pl?.getCurrentTime || st === null || endedRef.current) return;
+      const expected = (serverNow() - st) / 1000;
+      const dur = pl.getDuration?.() ?? 0;
+      if (dur > 0 && expected > dur - 0.5) return;
+      try {
+        if (Math.abs(pl.getCurrentTime() - expected) > 2) {
+          pl.seekTo(expected, true);
+        }
+      } catch {
+        /* noop */
+      }
+    }, 2000);
+  }, [serverNow, setInfo, clearKick, clearDrift]);
+
+  /** Starts as soon as the track is buffered AND the start time is known. */
+  const schedule = useCallback(() => {
+    if (kickedRef.current || !loadedRef.current) return;
+    const start = startAtRef.current;
+    if (start === null) return;
+    clearKick();
+    const delay = start - serverNow();
+    if (delay > 20) {
+      kickTimerRef.current = window.setTimeout(kick, delay);
+    } else {
+      kick();
+    }
+  }, [serverNow, kick, clearKick]);
+
+  // The shared start time arrives after everybody has reported "loaded".
   useEffect(() => {
+    startAtRef.current = startAtMs;
+    schedule();
+  }, [startAtMs, schedule]);
+
+  // "Restart sound" button
+  useEffect(() => {
+    if (resyncNonce === firstNonceRef.current) return;
+    kick();
+  }, [resyncNonce, kick]);
+
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+
     let cancelled = false;
-    setState("loading");
-    setAudioIssue(false);
+    let readyFallback: number | null = null;
+    loadedRef.current = false;
+    reportedRef.current = false;
+    kickedRef.current = false;
+    endedRef.current = false;
+    infoRef.current = { state: "loading", audioIssue: false };
+    cbRef.current.onInfo?.(infoRef.current);
+
+    // Never let one slow browser hold the whole room hostage.
+    const watchdog = window.setTimeout(report, 15000);
+
+    const markLoaded = () => {
+      if (loadedRef.current) return;
+      loadedRef.current = true;
+      if (!kickedRef.current) setInfo({ state: "ready" });
+      report();
+      schedule();
+    };
 
     loadYouTubeApi().then(() => {
-      if (cancelled || !hostRef.current) return;
+      if (cancelled) return;
+      const mount = document.createElement("div");
+      host.appendChild(mount);
 
-      const configure = (player: any) => {
-        try {
-          const dur = player.getDuration?.() ?? 0;
-          if (dur > 0) {
-            durationRef.current = dur;
-            // Full track: always start from the very beginning.
-            snipRef.current = 0;
-            return true;
-          }
-        } catch {
-          /* noop */
-        }
-        return false;
-      };
-
-      const kick = () => {
-        if (cancelled) return;
-        const p = playerRef.current;
-        if (!p?.playVideo) return;
-        const elapsedSec = Math.max(0, (serverNow() - startAtMs) / 1000);
-        const start = (snipRef.current ?? 0) + elapsedSec;
-        try {
-          p.seekTo(start, true);
-        } catch {
-          /* noop */
-        }
-        p.playVideo();
-        setState("playing");
-        // drift guard
-        driftRef.current = window.setInterval(() => {
-          const pl = playerRef.current;
-          if (!pl?.getCurrentTime || snipRef.current === null) return;
-          const expected =
-            snipRef.current + Math.max(0, (serverNow() - startAtMs) / 1000);
-          if (
-            durationRef.current > 0 &&
-            expected > durationRef.current - 0.5
-          ) {
-            return;
-          }
-          try {
-            const ct = pl.getCurrentTime();
-            if (Math.abs(ct - expected) > 2.5) {
-              pl.seekTo(expected, true);
-            }
-          } catch {
-            /* noop */
-          }
-        }, 2000);
-      };
-
-      const schedule = () => {
-        const delay = startAtMs - serverNow();
-        if (delay > 250) {
-          setState("queued");
-          kickTimerRef.current = window.setTimeout(kick, delay);
-        } else {
-          kick();
-        }
-      };
-
-      let scheduled = false;
-      const scheduleOnce = () => {
-        if (scheduled) return;
-        scheduled = true;
-        schedule();
-      };
-
-      const player = new window.YT.Player(hostRef.current, {
+      const player = new window.YT.Player(mount, {
         width: 2,
         height: 2,
         videoId,
@@ -176,32 +230,55 @@ export function SyncedYouTube({
           modestbranding: 1,
           playsinline: 1,
           rel: 0,
+          origin: window.location.origin,
         },
         events: {
           onReady: () => {
             if (cancelled) return;
-            if (configure(player)) scheduleOnce();
+            try {
+              // Muted playback is always allowed — it forces the browser to
+              // buffer the track while everybody else is still loading.
+              player.mute();
+              player.playVideo();
+            } catch {
+              /* noop */
+            }
+            readyFallback = window.setTimeout(markLoaded, 6000);
           },
           onStateChange: (e: any) => {
             if (cancelled) return;
-            const YT = window.YT;
-            if (e.data === YT.PlayerState.CUED) {
-              if (configure(player)) scheduleOnce();
-            } else if (e.data === YT.PlayerState.PLAYING) {
-              setState("playing");
-            } else if (e.data === YT.PlayerState.ENDED) {
-              clearTimers();
-              setState("ended");
-              onEndedRef.current?.();
-            } else if (e.data === YT.PlayerState.PAUSED) {
-              setAudioIssue(true);
+            const S = window.YT.PlayerState;
+            if (e.data === S.PLAYING) {
+              if (!kickedRef.current) {
+                // Preload done: freeze at the very beginning and wait.
+                try {
+                  player.pauseVideo();
+                  player.seekTo(0, true);
+                } catch {
+                  /* noop */
+                }
+                markLoaded();
+              } else {
+                setInfo({ state: "playing", audioIssue: false });
+              }
+            } else if (e.data === S.ENDED) {
+              if (kickedRef.current) {
+                endedRef.current = true;
+                clearDrift();
+                setInfo({ state: "ended" });
+                cbRef.current.onEnded?.();
+              }
+            } else if (e.data === S.PAUSED) {
+              if (kickedRef.current && !endedRef.current) {
+                setInfo({ audioIssue: true });
+              }
             }
           },
           onError: () => {
-            if (!cancelled) {
-              setState("error");
-              setAudioIssue(true);
-            }
+            if (cancelled) return;
+            setInfo({ state: "error", audioIssue: true });
+            // Tell the room we're "done" so nobody waits for a broken embed.
+            report();
           },
         },
       });
@@ -210,67 +287,25 @@ export function SyncedYouTube({
 
     return () => {
       cancelled = true;
-      clearTimers();
+      window.clearTimeout(watchdog);
+      if (readyFallback !== null) window.clearTimeout(readyFallback);
+      clearKick();
+      clearDrift();
       try {
         playerRef.current?.destroy?.();
       } catch {
         /* noop */
       }
       playerRef.current = null;
+      host.innerHTML = "";
     };
-    // NOTE: onEndedRef (not onEnded) is used inside — deps stay stable.
-  }, [videoId, startAtMs, serverNow, clearTimers]);
-
-  const resync = useCallback(() => {
-    const p = playerRef.current;
-    if (!p?.playVideo) return;
-    const elapsedSec = Math.max(0, (serverNow() - startAtMs) / 1000);
-    try {
-      p.seekTo((snipRef.current ?? 0) + elapsedSec, true);
-    } catch {
-      /* noop */
-    }
-    p.playVideo();
-    setAudioIssue(false);
-    setState("playing");
-  }, [serverNow, startAtMs]);
-
-  const spinning = state === "playing" && !audioIssue;
+  }, [videoId, report, schedule, setInfo, clearKick, clearDrift]);
 
   return (
-    <div className="flex flex-col items-center gap-6 py-2">
-      {/* hidden iframe */}
-      <div className="pointer-events-none fixed right-0 bottom-0 h-[3px] w-[3px] overflow-hidden opacity-[0.01]">
-        <div ref={hostRef} />
-      </div>
-
-      <Vinyl spinning={spinning} label={accent} size={210} />
-
-      <div className="flex items-center gap-3">
-        <Equalizer active={spinning} color={accent} />
-        <span className="text-sm text-white/50">
-          {state === "loading" && "Подключаюсь к YouTube…"}
-          {state === "queued" && !audioIssue && "Трек вот-вот начнётся…"}
-          {state === "playing" && !audioIssue && "Играет у всех одновременно"}
-          {state === "ended" && !audioIssue && "Трек доиграл до конца"}
-          {audioIssue && "Звук не пошёл? Нажми «Перезапустить»"}
-        </span>
-      </div>
-
-      {(audioIssue || state === "error") && state !== "ended" && (
-        <button
-          type="button"
-          onClick={resync}
-          className="flex items-center gap-2 rounded-full bg-white px-5 py-2.5 text-sm font-bold text-ink transition-transform hover:scale-105 active:scale-95"
-        >
-          <RefreshCw className="size-4" /> Перезапустить звук
-          <Volume2 className="size-4" />
-        </button>
-      )}
-
-      {state === "loading" && (
-        <Loader2 className="size-5 animate-spin text-white/30" />
-      )}
-    </div>
+    <div
+      ref={hostRef}
+      aria-hidden
+      className="pointer-events-none fixed right-0 bottom-0 h-[3px] w-[3px] overflow-hidden opacity-[0.01]"
+    />
   );
 }

@@ -2,6 +2,7 @@ import Link from "next/link";
 import {
   Check,
   Crown,
+  ExternalLink,
   History as HistoryIcon,
   Music2,
   Play,
@@ -16,6 +17,15 @@ export const dynamic = "force-dynamic";
 export const metadata = {
   title: "История игр — Чей трек?",
 };
+
+function plural(n: number, one: string, few: string, many: string) {
+  const m100 = n % 100;
+  if (m100 >= 11 && m100 <= 14) return many;
+  const m10 = n % 10;
+  if (m10 === 1) return one;
+  if (m10 >= 2 && m10 <= 4) return few;
+  return many;
+}
 
 const dateFmt = new Intl.DateTimeFormat("ru-RU", {
   day: "numeric",
@@ -62,21 +72,38 @@ export default async function HistoryPage() {
           {history.map(({ game, rounds }) => {
             const scoreByGuesser = new Map<
               string,
-              { name: string; points: number; color: string }
+              {
+                name: string;
+                points: number;
+                color: string;
+                correct: number;
+              }
             >();
             for (const r of rounds) {
               const entry = scoreByGuesser.get(r.guesserName) ?? {
                 name: r.guesserName,
                 points: 0,
                 color: r.guesserColor ?? "#FF2E88",
+                correct: 0,
               };
               entry.points += r.points ?? (r.correct ? 1 : 0);
+              if (r.correct) entry.correct += 1;
               scoreByGuesser.set(r.guesserName, entry);
             }
+            // Same ranking rules as the live leaderboard.
             const board = [...scoreByGuesser.values()].sort(
-              (a, b) => b.points - a.points,
+              (a, b) =>
+                b.points - a.points ||
+                b.correct - a.correct ||
+                a.name.localeCompare(b.name, "ru"),
             );
             const winner = board[0];
+            const coWinners = winner
+              ? board.filter(
+                  (b) =>
+                    b.points === winner.points && b.correct === winner.correct,
+                )
+              : [];
             const correctCount = rounds.filter((r) => r.correct).length;
 
             return (
@@ -103,14 +130,9 @@ export default async function HistoryPage() {
                   {winner && (
                     <div className="flex items-center gap-2 rounded-full border border-lime/30 bg-lime/10 px-4 py-2 text-sm font-semibold">
                       <Crown className="size-4 text-lime" />
-                      {winner.name}
+                      {coWinners.map((w) => w.name).join(" и ")}
                       <span className="text-white/50">
-                        · {winner.points}{" "}
-                        {winner.points === 1
-                          ? "очко"
-                          : winner.points < 5
-                            ? "очка"
-                            : "очков"}
+                        · {winner.points} {plural(winner.points, "очко", "очка", "очков")}
                       </span>
                     </div>
                   )}
@@ -172,6 +194,21 @@ export default async function HistoryPage() {
                           <Check className="size-4 shrink-0 text-lime" />
                         ) : (
                           <X className="size-4 shrink-0 text-neon/70" />
+                        )}
+                        {r.songUrl && (
+                          <a
+                            href={r.songUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            title={
+                              r.provider === "youtube"
+                                ? "Смотреть клип на YouTube"
+                                : "Открыть трек"
+                            }
+                            className="shrink-0 rounded-full p-1.5 text-white/30 transition-colors hover:bg-white/10 hover:text-white"
+                          >
+                            <ExternalLink className="size-3.5" />
+                          </a>
                         )}
                       </div>
                     ))}

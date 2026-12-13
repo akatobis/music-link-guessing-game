@@ -15,6 +15,8 @@ export const players = pgTable("players", {
   color: text("color").notNull().default("#FF2E88"),
   pin: text("pin"),
   lastSeenAt: timestamp("last_seen_at", { withTimezone: true, mode: "date" }),
+  /** Last poll from the /play page (used for the "everyone is ready" barrier). */
+  lastPlayAt: timestamp("last_play_at", { withTimezone: true, mode: "date" }),
   createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
     .defaultNow()
     .notNull(),
@@ -46,6 +48,8 @@ export const gameState = pgTable("game_state", {
   totalRounds: integer("total_rounds").notNull().default(0),
   roundOrder: jsonb("round_order").$type<string[]>().notNull().default([]),
   phaseEndsAt: timestamp("phase_ends_at", { withTimezone: true, mode: "date" }),
+  /** Song whose reveal is paused because somebody is watching the clip. */
+  holdSongId: uuid("hold_song_id"),
   updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" })
     .defaultNow()
     .notNull(),
@@ -70,6 +74,33 @@ export const liveAnswers = pgTable(
   (t) => [uniqueIndex("live_answers_song_player").on(t.songId, t.playerId)],
 );
 
+/**
+ * Per-round signals from players:
+ *  - "loaded": the track is buffered in this player's browser
+ *  - "next":   the player is ready to leave the reveal screen
+ */
+export const roundSignals = pgTable(
+  "round_signals",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    songId: uuid("song_id").notNull(),
+    playerId: uuid("player_id")
+      .notNull()
+      .references(() => players.id, { onDelete: "cascade" }),
+    kind: text("kind").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
+      .defaultNow()
+      .notNull(),
+  },
+  (t) => [
+    uniqueIndex("round_signals_kind_song_player").on(
+      t.kind,
+      t.songId,
+      t.playerId,
+    ),
+  ],
+);
+
 export const games = pgTable("games", {
   id: uuid("id").defaultRandom().primaryKey(),
   totalRounds: integer("total_rounds").notNull(),
@@ -87,6 +118,7 @@ export const gameRounds = pgTable("game_rounds", {
   songId: uuid("song_id"),
   songTitle: text("song_title").notNull().default(""),
   songArtist: text("song_artist").notNull().default(""),
+  songUrl: text("song_url"),
   provider: text("provider").notNull().default("youtube"),
   ownerId: uuid("owner_id"),
   ownerName: text("owner_name").notNull().default(""),

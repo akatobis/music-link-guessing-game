@@ -1,13 +1,20 @@
 import { NextResponse } from "next/server";
-import { db } from "@/db";
-import { gameState, liveAnswers, players, songs } from "@/db/schema";
 import { eq } from "drizzle-orm";
+import { db } from "@/db";
 import {
-  COUNTDOWN_S,
+  gameState,
+  liveAnswers,
+  players,
+  roundSignals,
+  songs,
+} from "@/db/schema";
+import {
   GAME_STATE_ID,
+  LOAD_TIMEOUT_S,
   getOrCreateState,
-  shuffleArray,
+  interleaveRounds,
   songKey,
+  type RoundCandidate,
 } from "@/lib/live";
 
 export const dynamic = "force-dynamic";
@@ -36,11 +43,14 @@ export async function POST() {
 
   // Collapse identical tracks added by several people into one round, and
   // drop tracks that literally everybody added (nobody could guess those).
-  const byKey = new Map<string, { ids: string[]; owners: Set<string> }>();
+  const byKey = new Map<string, RoundCandidate>();
   for (const s of songRows) {
     const k = songKey(s);
-    const entry = byKey.get(k) ?? { ids: [], owners: new Set<string>() };
-    entry.ids.push(s.id);
+    const entry = byKey.get(k) ?? {
+      id: s.id,
+      provider: s.provider,
+      owners: new Set<string>(),
+    };
     entry.owners.add(s.playerId);
     byKey.set(k, entry);
   }
@@ -52,18 +62,23 @@ export async function POST() {
     return NextResponse.json({ error: "no_rounds" }, { status: 422 });
   }
 
-  const order = shuffleArray(playable.map((e) => e.ids[0]));
+  // Mixed order: neighbours come from different services and different people.
+  const order = interleaveRounds(playable).map((e) => e.id);
   const now = new Date();
 
   await db.delete(liveAnswers);
+  await db.delete(roundSignals);
   await db
     .update(gameState)
     .set({
-      status: "countdown",
+      // "loading" = barrier: everybody pre-buffers the first track, then a
+      // shared countdown starts it at the same moment for all.
+      status: "loading",
       roundIndex: 0,
       totalRounds: order.length,
       roundOrder: order,
-      phaseEndsAt: new Date(now.getTime() + COUNTDOWN_S * 1000),
+      phaseEndsAt: new Date(now.getTime() + LOAD_TIMEOUT_S * 1000),
+      holdSongId: null,
       updatedAt: now,
     })
     .where(eq(gameState.id, GAME_STATE_ID));

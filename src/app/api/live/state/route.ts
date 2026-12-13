@@ -4,12 +4,15 @@ import { db } from "@/db";
 import { liveAnswers, players, songs } from "@/db/schema";
 import {
   advanceIfNeeded,
-  buildOwnerIndex,
+  buildLeaderboard,
   eligibleAnswerers,
   endRoundIfEveryoneAnswered,
   getOrCreateState,
-  songKey,
+  isPresent,
+  ownersOfSong,
+  signalSet,
   COUNTDOWN_S,
+  LOAD_TIMEOUT_S,
   MAX_ROUND_S,
   REVEAL_S,
   ONLINE_WINDOW_MS,
@@ -21,11 +24,13 @@ export async function GET(req: Request) {
   const url = new URL(req.url);
   const playerId = url.searchParams.get("playerId") ?? "";
 
-  // heartbeat → online presence
+  // Heartbeat: being here means "this player is on the game page".
+  // The "ready" barrier and "who must answer" both rely on it.
   if (playerId) {
+    const now = new Date();
     await db
       .update(players)
-      .set({ lastSeenAt: new Date() })
+      .set({ lastSeenAt: now, lastPlayAt: now })
       .where(eq(players.id, playerId))
       .catch(() => undefined);
   }
@@ -46,17 +51,15 @@ export async function GET(req: Request) {
   const onlineCount = playerRows.filter(
     (p) => p.lastSeenAt && p.lastSeenAt.getTime() > onlineCutoff,
   ).length;
+  const presentIds = playerRows
+    .filter((p) => isPresent(p, nowMs))
+    .map((p) => p.id);
 
   const answerRows = await db.select().from(liveAnswers);
 
-  const scores = playerRows
-    .map((p) => ({ playerId: p.id, name: p.name, color: p.color, points: 0 }))
-    .sort((a, b) => b.points - a.points);
-  const scoreMap = new Map(scores.map((s) => [s.playerId, s]));
-  for (const a of answerRows) {
-    const s = scoreMap.get(a.playerId);
-    if (s) s.points += a.points;
-  }
+  // NB: sort must happen AFTER points are summed, otherwise the "winner"
+  // is just the first registered player.
+  const scores = buildLeaderboard(playerRows, answerRows);
 
   const base = {
     serverNow: nowMs,
@@ -65,6 +68,7 @@ export async function GET(req: Request) {
     totalRounds: st.totalRounds,
     phaseEndsAt: st.phaseEndsAt?.getTime() ?? null,
     countdownS: COUNTDOWN_S,
+    loadTimeoutS: LOAD_TIMEOUT_S,
     maxRoundS: MAX_ROUND_S,
     revealS: REVEAL_S,
     scores,
@@ -72,6 +76,10 @@ export async function GET(req: Request) {
     onlineCount,
     playersCount: playerRows.length,
     meValid: playerMap.has(playerId),
+    presentIds,
+    loadedIds: [] as string[],
+    nextIds: [] as string[],
+    holding: false,
     song: null as null | {
       id: string;
       provider: string;
@@ -83,6 +91,7 @@ export async function GET(req: Request) {
       title: string;
       artist: string;
       thumbnail: string | null;
+      url: string;
       ownerId: string;
       ownerName: string;
       ownerColor: string;
@@ -110,6 +119,7 @@ export async function GET(req: Request) {
   };
 
   const inGame =
+    st.status === "loading" ||
     st.status === "countdown" ||
     st.status === "playing" ||
     st.status === "reveal";
@@ -127,11 +137,8 @@ export async function GET(req: Request) {
   const mine = roundAnswers.find((a) => a.playerId === playerId);
 
   // All players who added this exact track share ownership of the round.
-  const allSongs = await db.select().from(songs);
-  const ownerIds = [
-    ...(buildOwnerIndex(allSongs).get(songKey(song)) ??
-      new Set([song.playerId])),
-  ];
+  const ownerSet = await ownersOfSong(song);
+  const ownerIds = [...ownerSet];
   const owners = ownerIds
     .map((id) => playerMap.get(id))
     .filter((p): p is NonNullable<typeof p> => Boolean(p));
@@ -144,12 +151,13 @@ export async function GET(req: Request) {
     albumId: song.albumId,
     embedUrl: song.embedUrl,
   };
-  base.isOwner = ownerIds.includes(playerId);
-  base.answersCount = roundAnswers.length;
-  base.eligible = eligibleAnswerers(
-    playerRows,
-    new Set(ownerIds),
-    nowMs,
+  base.isOwner = ownerSet.has(playerId);
+
+  const expected = eligibleAnswerers(playerRows, ownerSet, nowMs);
+  const expectedSet = new Set(expected);
+  base.eligible = expected.length;
+  base.answersCount = roundAnswers.filter((a) =>
+    expectedSet.has(a.playerId),
   ).length;
   base.myAnswer = mine
     ? {
@@ -160,11 +168,18 @@ export async function GET(req: Request) {
       }
     : null;
 
+  if (st.status === "loading" || st.status === "countdown") {
+    base.loadedIds = [...(await signalSet(songId, "loaded"))];
+  }
+
   if (st.status === "reveal") {
+    base.nextIds = [...(await signalSet(songId, "next"))];
+    base.holding = st.holdSongId === songId;
     base.songInfo = {
       title: song.title,
       artist: song.artist,
       thumbnail: song.thumbnail,
+      url: song.url,
       ownerId: song.playerId,
       ownerName: owner?.name ?? "?",
       ownerColor: owner?.color ?? "#FF2E88",

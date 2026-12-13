@@ -1,6 +1,12 @@
 "use client";
 
-import { useCallback, useEffect, useState, useTransition } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useTransition,
+} from "react";
 import { useRouter } from "next/navigation";
 import { motion } from "framer-motion";
 import {
@@ -88,6 +94,8 @@ export default function LobbyClient({
     setMeChecked(true);
   }, []);
 
+  const prevStatus = useRef<string | null>(null);
+
   const load = useCallback(async () => {
     try {
       const id = loadMe();
@@ -98,10 +106,22 @@ export default function LobbyClient({
       if (!res.ok) return;
       const j = (await res.json()) as LobbyData;
       setData(j);
+
+      // Somebody pressed "Start" → pull everybody into the game at once, so
+      // all browsers begin pre-loading the first track at the same moment.
+      const prev = prevStatus.current;
+      prevStatus.current = j.status;
+      if (
+        id &&
+        (prev === "lobby" || prev === "finished") &&
+        j.status === "loading"
+      ) {
+        router.push("/play");
+      }
     } catch {
       /* keep previous state */
     }
-  }, []);
+  }, [router]);
 
   useEffect(() => {
     if (!meChecked) return;
@@ -161,7 +181,9 @@ export default function LobbyClient({
   const totalSongs = players.reduce((n, p) => n + p.songCount, 0);
   const readyPlayers = players.filter((p) => p.songCount > 0).length;
   const canStart = players.length >= 2 && readyPlayers === players.length;
-  const gameRunning = ["countdown", "playing", "reveal"].includes(data.status);
+  const gameRunning = ["loading", "countdown", "playing", "reveal"].includes(
+    data.status,
+  );
   const gameFinished = data.status === "finished";
   const onlineCount = players.filter((p) => p.online).length;
 

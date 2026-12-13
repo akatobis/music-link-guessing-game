@@ -1,14 +1,16 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   ArrowRight,
   Check,
+  Clapperboard,
   Crown,
   Disc3,
+  ExternalLink,
   EyeOff,
   Headphones,
   History,
@@ -17,16 +19,24 @@ import {
   Play,
   RefreshCw,
   SkipForward,
+  Target,
   Timer,
   Users,
+  Volume2,
   Wifi,
   X,
 } from "lucide-react";
-import type { MusicProvider } from "@/lib/providers";
+import { PROVIDER_META, type MusicProvider } from "@/lib/providers";
 import { ProviderChip } from "@/components/provider-chip";
 import { Equalizer } from "@/components/equalizer";
-import { SyncedYouTube, loadYouTubeApi } from "./synced-yt";
-import { celebrate, pop } from "@/lib/confetti";
+import { Vinyl } from "@/components/vinyl";
+import {
+  YouTubeEngine,
+  loadYouTubeApi,
+  type EngineInfo,
+} from "./synced-yt";
+import { ClipViewer } from "./clip-viewer";
+import { celebrate } from "@/lib/confetti";
 
 const LS_KEY = "qt-player-id";
 
@@ -38,7 +48,24 @@ interface ScoreRow {
   name: string;
   color: string;
   points: number;
+  correct: number;
+  answered: number;
+  totalMs: number;
+  accuracy: number;
+  rank: number;
 }
+
+const MEDALS = ["🥇", "🥈", "🥉"] as const;
+
+function plural(n: number, one: string, few: string, many: string) {
+  const m100 = n % 100;
+  if (m100 >= 11 && m100 <= 14) return many;
+  const m10 = n % 10;
+  if (m10 === 1) return one;
+  if (m10 >= 2 && m10 <= 4) return few;
+  return many;
+}
+
 interface PlayerLite {
   id: string;
   name: string;
@@ -61,6 +88,7 @@ interface LiveState {
   totalRounds: number;
   phaseEndsAt: number | null;
   countdownS: number;
+  loadTimeoutS: number;
   maxRoundS: number;
   revealS: number;
   scores: ScoreRow[];
@@ -68,6 +96,10 @@ interface LiveState {
   onlineCount: number;
   playersCount: number;
   meValid: boolean;
+  presentIds: string[];
+  loadedIds: string[];
+  nextIds: string[];
+  holding: boolean;
   song: {
     id: string;
     provider: string;
@@ -79,6 +111,7 @@ interface LiveState {
     title: string;
     artist: string;
     thumbnail: string | null;
+    url: string;
     ownerId: string;
     ownerName: string;
     ownerColor: string;
@@ -98,6 +131,8 @@ interface LiveState {
 
 const pad = (n: number) => String(n).padStart(2, "0");
 
+const JSON_HEADERS = { "Content-Type": "application/json" };
+
 export default function PlayClient() {
   const router = useRouter();
   const [meId, setMeId] = useState("");
@@ -108,7 +143,16 @@ export default function PlayClient() {
   const [busy, setBusy] = useState(false);
   const [trackEnded, setTrackEnded] = useState(false);
   const [skipping, setSkipping] = useState(false);
+  const [engine, setEngine] = useState<EngineInfo>({
+    state: "loading",
+    audioIssue: false,
+  });
+  const [resyncNonce, setResyncNonce] = useState(0);
+  const [clipOpen, setClipOpen] = useState(false);
+  const [votedRound, setVotedRound] = useState(-1);
   const offsetRef = useRef(0);
+  const samplesRef = useRef<{ rtt: number; off: number }[]>([]);
+  const reportedRef = useRef("");
   const [tick, setTick] = useState(() => Date.now());
 
   useEffect(() => {
@@ -122,14 +166,27 @@ export default function PlayClient() {
     async function poll() {
       try {
         const id = loadMe();
+        const t0 = Date.now();
         const r = await fetch(
           `/api/live/state?playerId=${encodeURIComponent(id)}`,
           { cache: "no-store" },
         );
         if (!r.ok) return;
         const j = (await r.json()) as LiveState;
+        const t1 = Date.now();
         if (stop) return;
-        offsetRef.current = j.serverNow - Date.now();
+        // Clock sync: assume the server stamped its time mid-flight and keep
+        // the offset measured with the lowest round-trip (most accurate).
+        const rtt = t1 - t0;
+        samplesRef.current.push({
+          rtt,
+          off: j.serverNow - (t0 + rtt / 2),
+        });
+        if (samplesRef.current.length > 12) samplesRef.current.shift();
+        const best = samplesRef.current.reduce((a, b) =>
+          b.rtt < a.rtt ? b : a,
+        );
+        offsetRef.current = best.off;
         setS(j);
       } catch {
         /* keep previous state */
@@ -160,10 +217,43 @@ export default function PlayClient() {
     if (s?.status === "finished") celebrate();
   }, [s?.status]);
 
-  // new round → forget previous track-ended flag
+  // new round / phase → forget per-round flags
   useEffect(() => {
     setTrackEnded(false);
   }, [s?.roundIndex, s?.status]);
+
+  useEffect(() => {
+    setClipOpen(false);
+  }, [s?.roundIndex]);
+
+  // allow reporting "loaded" again in the next round / next game
+  useEffect(() => {
+    if (s && !["loading", "countdown", "playing"].includes(s.status)) {
+      reportedRef.current = "";
+    }
+  }, [s]);
+
+  /** Tell the server this browser has the track buffered. */
+  const reportLoaded = useCallback(
+    async (songId: string) => {
+      if (!meId || reportedRef.current === songId) return;
+      reportedRef.current = songId;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const r = await fetch("/api/live/loaded", {
+            method: "POST",
+            headers: JSON_HEADERS,
+            body: JSON.stringify({ playerId: meId, songId }),
+          });
+          if (r.ok) return;
+        } catch {
+          /* retry */
+        }
+        await new Promise((res) => setTimeout(res, 800));
+      }
+    },
+    [meId],
+  );
 
   async function answer(guessedId: string) {
     if (!s || s.myAnswer || pendingGuess || !meId) return;
@@ -171,7 +261,7 @@ export default function PlayClient() {
     try {
       await fetch("/api/live/answer", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: JSON_HEADERS,
         body: JSON.stringify({ playerId: meId, guessedPlayerId: guessedId }),
       });
     } catch {
@@ -185,6 +275,30 @@ export default function PlayClient() {
       await fetch("/api/live/skip", { method: "POST" });
     } finally {
       setSkipping(false);
+    }
+  }
+
+  async function openClip() {
+    setClipOpen(true);
+    try {
+      // Pauses the reveal for everyone, so nobody misses the next track.
+      await fetch("/api/live/clip", { method: "POST" });
+    } catch {
+      /* the local player still works */
+    }
+  }
+
+  async function voteNext() {
+    if (!s || !meId) return;
+    setVotedRound(s.roundIndex);
+    try {
+      await fetch("/api/live/next", {
+        method: "POST",
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ playerId: meId }),
+      });
+    } catch {
+      setVotedRound(-1);
     }
   }
 
@@ -239,17 +353,21 @@ export default function PlayClient() {
   }
 
   const meScore = s.scores.find((x) => x.playerId === meId);
+  const accent = meScore?.color ?? "#8B5CF6";
+  const inRoundStatus = ["loading", "countdown", "playing", "reveal"].includes(
+    s.status,
+  );
 
   /* -------------------------------- sound gate -------------------------------- */
-  if (!soundOn && s.status !== "lobby") {
+  if (!soundOn && inRoundStatus) {
     return (
       <GateShell icon={<Headphones className="size-9 text-white" />}>
         <h1 className="font-display text-2xl font-extrabold sm:text-3xl">
           Врубай <span className="text-grad">звук</span>
         </h1>
         <p className="mx-auto mt-3 max-w-sm text-sm text-white/55">
-          Треки будут включаться автоматически и одновременно у всех. Нажми
-          кнопку — браузер разрешит звук, и больше ничего трогать не нужно
+          Треки подгружаются заранее, а стартуют одновременно у всех — когда
+          каждый будет готов. Нажми кнопку, чтобы браузер разрешил звук
           (кроме треков со Spotify и Яндекса — там play жмём вручную).
         </p>
         <button
@@ -296,30 +414,63 @@ export default function PlayClient() {
     );
   }
 
+  /* ------------------------------- derived values ------------------------------- */
+  const songId = s.song?.id ?? "";
+  const isYT = s.song?.provider === "youtube";
+  const roundLive =
+    Boolean(s.song) &&
+    (s.status === "loading" ||
+      s.status === "countdown" ||
+      s.status === "playing");
+
+  // Shared start time: planned end of the countdown (identical for everyone).
   const startAtMs =
     s.status === "countdown"
-      ? (s.phaseEndsAt ?? now)
-      : (s.phaseEndsAt ?? now) - s.maxRoundS * 1000;
+      ? s.phaseEndsAt
+      : s.status === "playing" && s.phaseEndsAt
+        ? s.phaseEndsAt - s.maxRoundS * 1000
+        : null;
+
   const secondsLeft = s.phaseEndsAt
     ? Math.max(0, Math.ceil((s.phaseEndsAt - now) / 1000))
     : 0;
-  const elapsedS = Math.max(0, Math.floor((now - startAtMs) / 1000));
+  const elapsedS = startAtMs
+    ? Math.max(0, Math.floor((now - startAtMs) / 1000))
+    : 0;
+
+  const presentSet = new Set(s.presentIds);
+  const loadedSet = new Set(s.loadedIds);
+  const loadPlayers = s.players.filter((p) => presentSet.has(p.id));
+  const loadedCount = loadPlayers.filter((p) => loadedSet.has(p.id)).length;
+
+  const readyTotal = Math.max(s.presentIds.length, 1);
+  const readyCount = s.nextIds.filter((id) => presentSet.has(id)).length;
+  const iVoted = s.nextIds.includes(meId) || votedRound === s.roundIndex;
+
   const answerProgress =
     s.eligible > 0 ? Math.min(1, s.answersCount / s.eligible) : 0;
-  // While the track plays the bar tracks answers, not time.
-  const phaseFraction =
-    s.status === "playing"
-      ? answerProgress
+
+  let phaseFraction = 0;
+  if (s.status === "loading") {
+    phaseFraction = loadPlayers.length ? loadedCount / loadPlayers.length : 0;
+  } else if (s.status === "playing") {
+    phaseFraction = answerProgress;
+  } else if (s.status === "countdown" && s.phaseEndsAt) {
+    phaseFraction = Math.min(
+      1,
+      Math.max(0, (s.phaseEndsAt - now) / (s.countdownS * 1000)),
+    );
+  } else if (s.status === "reveal") {
+    phaseFraction = s.holding
+      ? Math.min(1, readyCount / readyTotal)
       : s.phaseEndsAt
         ? Math.min(
             1,
-            Math.max(
-              0,
-              (s.phaseEndsAt - now) /
-                ((s.status === "countdown" ? s.countdownS : s.revealS) * 1000),
-            ),
+            Math.max(0, (s.phaseEndsAt - now) / (s.revealS * 1000)),
           )
         : 0;
+  }
+
   const waitingFor = Math.max(0, s.eligible - s.answersCount);
   const iAmDone = Boolean(s.myAnswer) || s.isOwner;
 
@@ -327,6 +478,9 @@ export default function PlayClient() {
   if (s.status === "finished") {
     const max = Math.max(...s.scores.map((x) => x.points), 1);
     const winner = s.scores[0];
+    const champions = s.scores.filter((x) => x.rank === 1);
+    const avgSec = (row: ScoreRow) =>
+      row.correct > 0 ? (row.totalMs / row.correct / 1000).toFixed(1) : null;
     return (
       <div className="mx-auto max-w-3xl px-4 py-14 sm:px-6">
         <motion.div
@@ -342,14 +496,22 @@ export default function PlayClient() {
           </h1>
           {winner && (
             <p className="mt-4 text-white/55">
-              Лучший музыкальный детектив —{" "}
-              <span
-                className="font-display font-bold"
-                style={{ color: winner.color }}
-              >
-                {winner.name}
-              </span>{" "}
-              · {winner.points} очков
+              {champions.length > 1
+                ? "Ничья на вершине — "
+                : "Лучший музыкальный детектив — "}
+              {champions.map((c, i) => (
+                <span key={c.playerId}>
+                  {i > 0 && <span className="text-white/35"> и </span>}
+                  <span
+                    className="font-display font-bold"
+                    style={{ color: c.color }}
+                  >
+                    {c.name}
+                  </span>
+                </span>
+              ))}
+              {" · "}
+              {winner.points} {plural(winner.points, "очко", "очка", "очков")}
             </p>
           )}
           <p className="mt-2 flex items-center justify-center gap-2 text-xs text-white/35">
@@ -381,8 +543,8 @@ export default function PlayClient() {
                 }}
               />
               <div className="relative flex items-center gap-4">
-                <span className="font-display w-7 text-center text-sm font-bold text-white/35">
-                  {i + 1}
+                <span className="font-display w-7 text-center text-base font-bold text-white/35">
+                  {row.rank <= 3 ? MEDALS[row.rank - 1] : row.rank}
                 </span>
                 <span
                   className="font-display grid size-11 place-items-center rounded-2xl text-lg font-bold"
@@ -393,10 +555,23 @@ export default function PlayClient() {
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2 font-semibold">
                     {row.name}
-                    {i === 0 && <Crown className="size-4 text-lime" />}
+                    {row.rank === 1 && <Crown className="size-4 text-lime" />}
                     {row.playerId === meId && (
                       <span className="rounded-full bg-white/10 px-2 py-0.5 text-[10px] font-semibold tracking-wider text-white/60 uppercase">
                         ты
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-white/40">
+                    <span className="flex items-center gap-1">
+                      <Target className="size-3" />
+                      {row.correct} из {row.answered}
+                      {row.answered > 0 && ` · ${row.accuracy}%`}
+                    </span>
+                    {avgSec(row) && (
+                      <span className="flex items-center gap-1">
+                        <Timer className="size-3" />
+                        {avgSec(row)}с в среднем
                       </span>
                     )}
                   </div>
@@ -447,9 +622,24 @@ export default function PlayClient() {
     );
   }
 
-  /* ---------------------------- countdown / playing / reveal --------------------------- */
+  /* ------------------------ loading / countdown / playing / reveal ------------------------ */
   return (
     <div className="mx-auto max-w-3xl px-4 pt-8 pb-24 sm:px-6">
+      {/* Hidden YouTube engine: mounted from the "loading" phase on, so the
+          track is already buffered when the shared countdown ends. */}
+      {roundLive && s.song && isYT && (
+        <YouTubeEngine
+          key={`${s.song.id}-${s.roundIndex}`}
+          videoId={s.song.providerId}
+          startAtMs={startAtMs}
+          offsetRef={offsetRef}
+          resyncNonce={resyncNonce}
+          onLoaded={() => reportLoaded(songId)}
+          onEnded={() => setTrackEnded(true)}
+          onInfo={setEngine}
+        />
+      )}
+
       {/* header */}
       <div className="mb-5 flex items-center justify-between gap-4">
         <div className="font-display text-sm font-bold tracking-widest text-white/60">
@@ -462,10 +652,19 @@ export default function PlayClient() {
               <Users className="size-4 text-aqua" />
               ответили {s.answersCount} / {s.eligible}
             </>
+          ) : s.status === "loading" ? (
+            <>
+              <Loader2 className="size-4 animate-spin text-aqua" />
+              готовы {loadedCount} / {loadPlayers.length}
+            </>
           ) : (
             <>
               <Timer className="size-4 text-neon" />
-              {s.status === "countdown" ? "старт" : `разгадка · ${secondsLeft}с`}
+              {s.status === "countdown"
+                ? "старт"
+                : s.holding
+                  ? `пауза · готовы ${readyCount} / ${readyTotal}`
+                  : `разгадка · ${secondsLeft}с`}
             </>
           )}
         </div>
@@ -478,45 +677,10 @@ export default function PlayClient() {
       </div>
 
       <AnimatePresence mode="wait">
-        {/* COUNTDOWN */}
-        {s.status === "countdown" && (
+        {/* STAGE: loading → countdown → playing (one persistent card) */}
+        {roundLive && s.song && (
           <motion.section
-            key={`countdown-${s.roundIndex}`}
-            initial={{ opacity: 0, scale: 0.95 }}
-            animate={{ opacity: 1, scale: 1 }}
-            exit={{ opacity: 0, scale: 0.98 }}
-            className="glass relative flex min-h-[380px] flex-col items-center justify-center overflow-hidden rounded-[2rem] p-8 text-center"
-          >
-            {s.song && (
-              <div className="absolute top-6 left-6">
-                <ProviderChip provider={s.song.provider as MusicProvider} />
-              </div>
-            )}
-            <p className="text-sm font-semibold tracking-[0.3em] text-white/40 uppercase">
-              приготовься
-            </p>
-            <motion.div
-              key={secondsLeft}
-              initial={{ scale: 1.6, opacity: 0 }}
-              animate={{ scale: 1, opacity: 1 }}
-              className="font-display my-4 text-[7rem] leading-none font-black text-grad sm:text-[9rem]"
-            >
-              {secondsLeft}
-            </motion.div>
-            <p className="max-w-xs text-sm text-white/50">
-              {s.song?.provider === "youtube"
-                ? "Трек включится сам — просто слушай"
-                : `Это ${
-                    s.song?.provider === "spotify" ? "Spotify" : "Яндекс Музыка"
-                  } — как только пойдёт время, жми play в плеере`}
-            </p>
-          </motion.section>
-        )}
-
-        {/* PLAYING */}
-        {s.status === "playing" && s.song && (
-          <motion.section
-            key={`playing-${s.roundIndex}`}
+            key={`stage-${s.roundIndex}`}
             initial={{ opacity: 0, y: 24 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -16 }}
@@ -525,122 +689,242 @@ export default function PlayClient() {
           >
             <div
               className="pointer-events-none absolute -top-24 left-1/2 h-56 w-[30rem] -translate-x-1/2 rounded-full opacity-25 blur-3xl"
-              style={{ background: meScore?.color ?? "#8B5CF6" }}
+              style={{ background: accent }}
             />
 
             <div className="relative mb-4 flex items-center justify-between gap-3">
               <ProviderChip provider={s.song.provider as MusicProvider} />
               <span className="text-xs text-white/35">
-                {s.song.provider === "youtube"
-                  ? "звук без картинки — так честнее"
-                  : "жми play в плеере"}
+                {s.status === "loading"
+                  ? "подгружаем у всех"
+                  : s.status === "countdown"
+                    ? "все готовы"
+                    : isYT
+                      ? "звук без картинки — так честнее"
+                      : "жми play в плеере"}
               </span>
             </div>
 
-            <div className="relative">
-              {s.song.provider === "youtube" ? (
-                <SyncedYouTube
-                  key={s.song.id}
-                  videoId={s.song.providerId}
-                  startAtMs={startAtMs}
-                  offsetRef={offsetRef}
-                  accent={meScore?.color ?? "#8B5CF6"}
-                  onEnded={() => setTrackEnded(true)}
-                />
-              ) : (
-                <NativeAudioEmbed
-                  key={s.song.id}
-                  provider={s.song.provider as MusicProvider}
-                  embedUrl={s.song.embedUrl}
-                />
-              )}
-            </div>
+            {/* Spotify / Yandex iframe stays mounted (hidden) while loading */}
+            {!isYT && (
+              <NativeAudioEmbed
+                key={s.song.id}
+                provider={s.song.provider as MusicProvider}
+                embedUrl={s.song.embedUrl}
+                visible={s.status === "playing"}
+                onLoaded={() => reportLoaded(songId)}
+              />
+            )}
 
-            {/* answers zone */}
-            <div className="relative mt-6 border-t border-white/8 pt-6">
-              {iAmDone ? (
-                <div className="flex flex-col items-center gap-3 py-2 text-center">
-                  {s.isOwner ? (
-                    <>
-                      <EyeOff className="size-6 text-white/40" />
-                      <p className="font-display text-lg font-bold">
-                        Тс-с-с… это твой трек!
-                      </p>
-                    </>
-                  ) : s.myAnswer?.correct ? (
-                    <span className="flex items-center gap-2 rounded-full bg-lime/15 px-5 py-2.5 font-display text-lg font-bold text-lime">
-                      <Check className="size-5" /> Верно! +{s.myAnswer.points}
-                    </span>
-                  ) : (
-                    <span className="flex items-center gap-2 rounded-full bg-neon/15 px-5 py-2.5 font-display text-lg font-bold text-neon">
-                      <X className="size-5" /> Мимо
-                    </span>
-                  )}
-
-                  {waitingFor > 0 ? (
-                    <div className="flex flex-col items-center gap-2">
-                      <p className="flex items-center gap-2 text-sm text-white/55">
-                        <Equalizer active color="var(--color-aqua)" bars={3} />
-                        Музыка играет — ждём ещё{" "}
-                        <span className="font-bold text-white">
-                          {waitingFor}
-                        </span>{" "}
-                        {waitingFor === 1 ? "игрока" : "игроков"}
-                      </p>
-                      <p className="text-xs text-white/35">
-                        раунд закончится, как только ответят все
-                        {trackEnded && " · трек уже доиграл"}
-                      </p>
-                      <button
-                        type="button"
-                        onClick={showAnswer}
-                        disabled={skipping}
-                        className={`mt-1 flex items-center gap-2 rounded-full px-5 py-2.5 text-xs font-bold transition-all ${
-                          trackEnded
-                            ? "animate-glow-pulse bg-white text-ink hover:scale-105"
-                            : "border border-white/15 bg-white/5 text-white/60 hover:bg-white/10"
+            {/* LOADING */}
+            {s.status === "loading" && (
+              <div className="relative flex flex-col items-center gap-5 py-4 text-center">
+                <Vinyl spinning={false} label={accent} size={150} />
+                <div>
+                  <p className="font-display text-lg font-bold">
+                    Подгружаем трек у всех
+                  </p>
+                  <p className="mx-auto mt-1 max-w-xs text-xs text-white/45">
+                    Музыка включится одновременно, когда у каждого игрока всё
+                    загрузится — без «у меня ещё грузится».
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  {loadPlayers.map((p) => {
+                    const ok = loadedSet.has(p.id);
+                    return (
+                      <span
+                        key={p.id}
+                        className={`flex items-center gap-2 rounded-full border py-1.5 pr-3 pl-1.5 text-xs font-semibold transition-colors ${
+                          ok
+                            ? "border-lime/40 bg-lime/10 text-lime"
+                            : "border-white/10 bg-white/5 text-white/50"
                         }`}
                       >
-                        {skipping ? (
-                          <Loader2 className="size-3.5 animate-spin" />
+                        <span
+                          className="font-display grid size-6 place-items-center rounded-full text-[11px] font-bold text-white"
+                          style={{ background: p.color }}
+                        >
+                          {p.name.slice(0, 1).toUpperCase()}
+                        </span>
+                        {p.name}
+                        {ok ? (
+                          <Check className="size-3.5" />
                         ) : (
-                          <SkipForward className="size-3.5" />
+                          <Loader2 className="size-3.5 animate-spin" />
                         )}
-                        Не ждать — показать ответ
+                      </span>
+                    );
+                  })}
+                </div>
+                {isYT && engine.state === "error" && (
+                  <p className="max-w-xs text-xs text-neon">
+                    Этот трек не запускается в твоём браузере — остальные
+                    слышат его как обычно, тебя ждать не будут.
+                  </p>
+                )}
+                {!isYT && (
+                  <p className="text-xs text-white/40">
+                    Когда начнётся игра, нажми play в плеере.
+                  </p>
+                )}
+              </div>
+            )}
+
+            {/* COUNTDOWN */}
+            {s.status === "countdown" && (
+              <div className="relative flex min-h-[260px] flex-col items-center justify-center text-center">
+                <p className="text-sm font-semibold tracking-[0.3em] text-white/40 uppercase">
+                  все готовы
+                </p>
+                <motion.div
+                  key={secondsLeft}
+                  initial={{ scale: 1.6, opacity: 0 }}
+                  animate={{ scale: 1, opacity: 1 }}
+                  className="font-display my-3 text-[7rem] leading-none font-black text-grad sm:text-[9rem]"
+                >
+                  {Math.max(secondsLeft, 1)}
+                </motion.div>
+                <p className="max-w-xs text-sm text-white/50">
+                  {isYT
+                    ? "Трек стартует сам — у всех в один момент"
+                    : "Как только отсчёт закончится — жми play в плеере"}
+                </p>
+              </div>
+            )}
+
+            {/* PLAYING */}
+            {s.status === "playing" && (
+              <>
+                {isYT && (
+                  <div className="relative flex flex-col items-center gap-6 py-2">
+                    <Vinyl
+                      spinning={engine.state === "playing" && !engine.audioIssue}
+                      label={accent}
+                      size={210}
+                    />
+                    <div className="flex items-center gap-3">
+                      <Equalizer
+                        active={engine.state === "playing" && !engine.audioIssue}
+                        color={accent}
+                      />
+                      <span className="text-sm text-white/50">
+                        {engine.audioIssue
+                          ? engine.state === "error"
+                            ? "Этот трек не запускается у тебя"
+                            : "Звук не пошёл? Нажми «Перезапустить»"
+                          : engine.state === "ended"
+                            ? "Трек доиграл до конца"
+                            : engine.state === "playing"
+                              ? "Играет у всех одновременно"
+                              : "Подключаюсь…"}
+                      </span>
+                    </div>
+                    {engine.audioIssue && engine.state !== "ended" && (
+                      <button
+                        type="button"
+                        onClick={() => setResyncNonce((n) => n + 1)}
+                        className="flex items-center gap-2 rounded-full bg-white px-5 py-2.5 text-sm font-bold text-ink transition-transform hover:scale-105 active:scale-95"
+                      >
+                        <RefreshCw className="size-4" /> Перезапустить звук
+                        <Volume2 className="size-4" />
                       </button>
+                    )}
+                  </div>
+                )}
+
+                {/* answers zone */}
+                <div className="relative mt-6 border-t border-white/8 pt-6">
+                  {iAmDone ? (
+                    <div className="flex flex-col items-center gap-3 py-2 text-center">
+                      {s.isOwner ? (
+                        <>
+                          <EyeOff className="size-6 text-white/40" />
+                          <p className="font-display text-lg font-bold">
+                            Тс-с-с… это твой трек!
+                          </p>
+                        </>
+                      ) : s.myAnswer?.correct ? (
+                        <span className="flex items-center gap-2 rounded-full bg-lime/15 px-5 py-2.5 font-display text-lg font-bold text-lime">
+                          <Check className="size-5" /> Верно! +
+                          {s.myAnswer.points}
+                        </span>
+                      ) : (
+                        <span className="flex items-center gap-2 rounded-full bg-neon/15 px-5 py-2.5 font-display text-lg font-bold text-neon">
+                          <X className="size-5" /> Мимо
+                        </span>
+                      )}
+
+                      {waitingFor > 0 ? (
+                        <div className="flex flex-col items-center gap-2">
+                          <p className="flex items-center gap-2 text-sm text-white/55">
+                            <Equalizer
+                              active
+                              color="var(--color-aqua)"
+                              bars={3}
+                            />
+                            Музыка играет — ждём ещё{" "}
+                            <span className="font-bold text-white">
+                              {waitingFor}
+                            </span>{" "}
+                            {waitingFor === 1 ? "игрока" : "игроков"}
+                          </p>
+                          <p className="text-xs text-white/35">
+                            раунд закончится, как только ответят все
+                            {trackEnded && " · трек уже доиграл"}
+                          </p>
+                          <button
+                            type="button"
+                            onClick={showAnswer}
+                            disabled={skipping}
+                            className={`mt-1 flex items-center gap-2 rounded-full px-5 py-2.5 text-xs font-bold transition-all ${
+                              trackEnded
+                                ? "animate-glow-pulse bg-white text-ink hover:scale-105"
+                                : "border border-white/15 bg-white/5 text-white/60 hover:bg-white/10"
+                            }`}
+                          >
+                            {skipping ? (
+                              <Loader2 className="size-3.5 animate-spin" />
+                            ) : (
+                              <SkipForward className="size-3.5" />
+                            )}
+                            Не ждать — показать ответ
+                          </button>
+                        </div>
+                      ) : (
+                        <p className="text-xs text-white/40">
+                          все ответили · показываю разгадку…
+                        </p>
+                      )}
                     </div>
                   ) : (
-                    <p className="text-xs text-white/40">
-                      все ответили · показываю разгадку…
-                    </p>
+                    <>
+                      <p className="mb-4 text-center font-display text-sm font-bold tracking-[0.3em] text-white/40 uppercase">
+                        Чей это трек?
+                      </p>
+                      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+                        {s.players
+                          .filter((p) => p.id !== meId)
+                          .map((p) => (
+                            <AnswerButton
+                              key={p.id}
+                              player={p}
+                              pending={pendingGuess === p.id}
+                              disabled={Boolean(pendingGuess)}
+                              onClick={() => answer(p.id)}
+                            />
+                          ))}
+                      </div>
+                      <p className="mt-4 text-center text-xs text-white/35">
+                        Трек играет целиком · чем быстрее ответишь, тем больше
+                        очков (до +150) · идёт {Math.floor(elapsedS / 60)}:
+                        {pad(elapsedS % 60)}
+                      </p>
+                    </>
                   )}
                 </div>
-              ) : (
-                <>
-                  <p className="mb-4 text-center font-display text-sm font-bold tracking-[0.3em] text-white/40 uppercase">
-                    Чей это трек?
-                  </p>
-                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-                    {s.players
-                      .filter((p) => p.id !== meId)
-                      .map((p) => (
-                        <AnswerButton
-                          key={p.id}
-                          player={p}
-                          pending={pendingGuess === p.id}
-                          disabled={Boolean(pendingGuess)}
-                          onClick={() => answer(p.id)}
-                        />
-                      ))}
-                  </div>
-                  <p className="mt-4 text-center text-xs text-white/35">
-                    Трек играет целиком · чем быстрее ответишь, тем больше
-                    очков (до +150) · идёт{" "}
-                    {Math.floor(elapsedS / 60)}:{pad(elapsedS % 60)}
-                  </p>
-                </>
-              )}
-            </div>
+              </>
+            )}
           </motion.section>
         )}
 
@@ -760,11 +1044,81 @@ export default function PlayClient() {
               </div>
             )}
 
-            <p className="relative mt-5 text-center text-xs text-white/35">
-              {s.roundIndex + 1 < s.totalRounds
-                ? `следующий трек через ${secondsLeft}с`
-                : "Итоги через пару секунд…"}
-            </p>
+            {/* clip + "next" controls */}
+            <div className="relative mt-6 flex flex-wrap items-center gap-2.5 border-t border-white/8 pt-5">
+              {isYT && (
+                <button
+                  type="button"
+                  onClick={openClip}
+                  disabled={clipOpen}
+                  className="flex items-center gap-2 rounded-full bg-gradient-to-r from-neon to-viol px-5 py-2.5 text-sm font-bold shadow-[0_8px_30px_-10px_rgba(255,46,136,0.7)] transition-transform enabled:hover:scale-105 enabled:active:scale-95 disabled:opacity-60"
+                >
+                  <Clapperboard className="size-4" />
+                  {clipOpen ? "Клип открыт" : "Смотреть клип"}
+                </button>
+              )}
+              <a
+                href={s.songInfo.url}
+                target="_blank"
+                rel="noreferrer"
+                className="flex items-center gap-2 rounded-full border border-white/15 bg-white/5 px-4 py-2.5 text-xs font-semibold text-white/70 transition-colors hover:bg-white/10 hover:text-white"
+              >
+                <ExternalLink className="size-3.5" />
+                {isYT
+                  ? "Открыть на YouTube"
+                  : `Открыть в ${
+                      PROVIDER_META[(s.song?.provider ?? "spotify") as MusicProvider]
+                        .label
+                    }`}
+              </a>
+
+              <button
+                type="button"
+                onClick={voteNext}
+                disabled={iVoted}
+                className={`ml-auto flex items-center gap-2 rounded-full px-5 py-2.5 text-sm font-bold transition-all ${
+                  iVoted
+                    ? "bg-white/10 text-white/50"
+                    : "bg-white text-ink hover:scale-105 active:scale-95"
+                }`}
+              >
+                {iVoted ? (
+                  <Check className="size-4" />
+                ) : (
+                  <ArrowRight className="size-4" />
+                )}
+                {iVoted ? "Жду остальных" : "Дальше"}
+                <span className="font-display text-xs opacity-60">
+                  {readyCount}/{readyTotal}
+                </span>
+              </button>
+            </div>
+
+            {s.holding && (
+              <p className="relative mt-3 flex items-center gap-2 rounded-2xl border border-aqua/25 bg-aqua/10 px-4 py-2.5 text-xs text-aqua">
+                <Clapperboard className="size-4 shrink-0" />
+                Игра на паузе — кто-то смотрит клип. Следующий трек начнётся,
+                когда все нажмут «Дальше».
+              </p>
+            )}
+
+            {clipOpen && isYT && s.song && (
+              <div className="relative mt-4">
+                <ClipViewer videoId={s.song.providerId} />
+                <p className="mt-2 text-center text-[11px] text-white/35">
+                  Если видео не воспроизводится — правообладатель запретил
+                  встраивание, используй «Открыть на YouTube».
+                </p>
+              </div>
+            )}
+
+            {!s.holding && (
+              <p className="relative mt-4 text-center text-xs text-white/35">
+                {s.roundIndex + 1 < s.totalRounds
+                  ? `следующий трек через ${secondsLeft}с — или как только все нажмут «Дальше»`
+                  : "Итоги через пару секунд…"}
+              </p>
+            )}
           </motion.section>
         )}
       </AnimatePresence>
@@ -853,40 +1207,71 @@ function AnswerButton({
   );
 }
 
+/**
+ * Spotify / Yandex embed. It stays mounted from the "loading" phase so the
+ * page is already loaded when the round starts; it is only moved off-screen
+ * (never unmounted) until it is needed.
+ */
 function NativeAudioEmbed({
   provider,
   embedUrl,
+  visible,
+  onLoaded,
 }: {
   provider: MusicProvider;
   embedUrl: string;
+  visible: boolean;
+  onLoaded: () => void;
 }) {
   const [tapped, setTapped] = useState(false);
+  const loadedCb = useRef(onLoaded);
+
+  useEffect(() => {
+    loadedCb.current = onLoaded;
+  });
+
+  // Never block the room if the embed refuses to fire its load event.
+  useEffect(() => {
+    const t = window.setTimeout(() => loadedCb.current?.(), 12000);
+    return () => window.clearTimeout(t);
+  }, []);
+
   const src =
     provider === "spotify"
       ? `${embedUrl}?utm_source=generator&theme=0`
       : embedUrl;
+
   return (
-    <div className="flex flex-col items-center gap-4">
+    <div
+      aria-hidden={!visible}
+      className={
+        visible
+          ? "relative flex flex-col items-center gap-4"
+          : "pointer-events-none absolute top-0 -left-[9999px] w-[400px] opacity-0"
+      }
+    >
       <iframe
         src={src}
         className="w-full max-w-md rounded-2xl border-0"
         height={provider === "spotify" ? 152 : 150}
         allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture"
         title={`${provider} player`}
-        onLoad={() => setTapped(false)}
+        onLoad={() => loadedCb.current?.()}
       />
-      <button
-        type="button"
-        onClick={() => setTapped(true)}
-        className={`flex items-center gap-2 rounded-full px-5 py-2.5 text-sm font-bold transition-all ${
-          tapped
-            ? "bg-white/10 text-white/40"
-            : "animate-glow-pulse bg-white text-ink hover:scale-105"
-        }`}
-      >
-        <Play className="size-4" />
-        {tapped ? "Слушай и угадывай!" : "Нажми play в плеере выше ↑"}
-      </button>
+      {visible && (
+        <button
+          type="button"
+          onClick={() => setTapped(true)}
+          className={`flex items-center gap-2 rounded-full px-5 py-2.5 text-sm font-bold transition-all ${
+            tapped
+              ? "bg-white/10 text-white/40"
+              : "animate-glow-pulse bg-white text-ink hover:scale-105"
+          }`}
+        >
+          <Play className="size-4" />
+          {tapped ? "Слушай и угадывай!" : "Нажми play в плеере выше ↑"}
+        </button>
+      )}
     </div>
   );
 }
